@@ -1,0 +1,178 @@
+"""Tell Noteable when feedback is released, so it can pass the grade back to the LMS.
+
+The design is deliberately thin:
+
+* nbexchange records a small "feedback released" signal in the same database
+  transaction as the release itself (an outbox row).
+* A periodic publisher POSTs pending signals to Noteable with a shared bearer token.
+* Noteable reads the grade from the course gradebook itself, so nbexchange never
+  needs to know or verify grades, and replaying a signal is always harmless.
+
+Publication is enabled only when both ``GRADE_EVENT_ENDPOINT`` and
+``GRADE_EVENT_SERVICE_TOKEN`` are set. When disabled nothing is recorded.
+"""
+
+import json
+import logging
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import or_, update
+from tornado.httpclient import AsyncHTTPClient, HTTPClientError, HTTPRequest
+
+from nbexchange.database import scoped_session
+from nbexchange.models.grade_events import GradeEvent
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+TRANSIENT_STATUSES = {408, 425, 429}
+MAX_ATTEMPTS = 48  # about two days once the backoff reaches its one-hour cap
+CLAIM_SECONDS = 120
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def endpoint():
+    return os.environ.get("GRADE_EVENT_ENDPOINT", "").strip()
+
+
+def service_token():
+    return os.environ.get("GRADE_EVENT_SERVICE_TOKEN", "").strip()
+
+
+def enabled():
+    return bool(endpoint() and service_token())
+
+
+def retention_days():
+    return int(os.environ.get("GRADE_EVENT_RETENTION_DAYS", "30"))
+
+
+def record_feedback_released(session, *, org_id, course_code, assignment_code, student_id, notebook):
+    """Add a feedback-released signal to the caller's transaction. Returns the row, or None if disabled."""
+    if not enabled():
+        return None
+    event_id = str(uuid.uuid4())
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "type": "feedback_released",
+        "event_id": event_id,
+        "occurred_at": _now().isoformat(),
+        "organisation_id": int(org_id),
+        "course_code": course_code,
+        "assignment_code": assignment_code,
+        "student_id": student_id,
+        "notebook": notebook,
+    }
+    event = GradeEvent(event_id=event_id, payload=json.dumps(payload, sort_keys=True), created_at=_now())
+    session.add(event)
+    return event
+
+
+def _backoff(attempts):
+    return timedelta(seconds=min(3600, 30 * 2 ** max(0, attempts - 1)))
+
+
+def _claim_due(batch_size):
+    """Claim up to batch_size due rows. Safe with several replicas: a row is only claimed by one UPDATE."""
+    now = _now()
+    claimed = []
+    with scoped_session() as session:
+        candidates = (
+            session.query(GradeEvent.id)
+            .filter(GradeEvent.sent_at.is_(None), GradeEvent.failed_at.is_(None))
+            .filter(or_(GradeEvent.next_attempt_at.is_(None), GradeEvent.next_attempt_at <= now))
+            .order_by(GradeEvent.id)
+            .limit(batch_size)
+            .all()
+        )
+        for (pk,) in candidates:
+            result = session.execute(
+                update(GradeEvent)
+                .where(
+                    GradeEvent.id == pk,
+                    GradeEvent.sent_at.is_(None),
+                    GradeEvent.failed_at.is_(None),
+                    or_(GradeEvent.next_attempt_at.is_(None), GradeEvent.next_attempt_at <= now),
+                )
+                .values(next_attempt_at=now + timedelta(seconds=CLAIM_SECONDS), attempts=GradeEvent.attempts + 1)
+            )
+            if result.rowcount == 1:
+                claimed.append(pk)
+        rows = session.query(GradeEvent).filter(GradeEvent.id.in_(claimed)).order_by(GradeEvent.id).all() if claimed else []
+        return [(row.id, row.event_id, row.payload, row.attempts) for row in rows]
+
+
+def _record_outcome(pk, *, sent=False, error=None, permanent=False, attempts=0):
+    now = _now()
+    with scoped_session() as session:
+        row = session.get(GradeEvent, pk)
+        if row is None:  # pruned or deleted meanwhile
+            return
+        if sent:
+            row.sent_at, row.next_attempt_at, row.last_error = now, None, None
+        elif permanent or attempts >= MAX_ATTEMPTS:
+            row.failed_at, row.next_attempt_at, row.last_error = now, None, (error or "")[:255]
+        else:
+            row.next_attempt_at, row.last_error = now + _backoff(attempts), (error or "")[:255]
+
+
+async def _send(event_id, payload):
+    request = HTTPRequest(
+        endpoint(),
+        method="POST",
+        body=payload,
+        headers={
+            "Authorization": f"Bearer {service_token()}",
+            "Content-Type": "application/json",
+            "Idempotency-Key": event_id,
+        },
+        follow_redirects=False,
+        connect_timeout=5,
+        request_timeout=10,
+    )
+    return await AsyncHTTPClient().fetch(request, raise_error=True)
+
+
+async def publish_pending(batch_size=100):
+    """Publish due signals once. Returns a dict of counts (for logs and tests)."""
+    counts = {"sent": 0, "retry": 0, "failed": 0, "pruned": 0}
+    if not enabled():
+        return counts
+    for pk, event_id, payload, attempts in _claim_due(batch_size):
+        try:
+            await _send(event_id, payload)
+        except HTTPClientError as exc:
+            status = exc.code
+            # 599 is Tornado's code for connection errors and timeouts.
+            permanent = 400 <= status < 500 and status not in TRANSIENT_STATUSES
+            _record_outcome(pk, error=f"HTTP {status}", permanent=permanent, attempts=attempts)
+            if permanent:
+                logger.error("Noteable rejected grade event %s with HTTP %s; not retrying", event_id, status)
+                counts["failed"] += 1
+            else:
+                counts["retry"] += 1
+        except Exception as exc:  # DNS failures, refused connections and similar
+            _record_outcome(pk, error=type(exc).__name__, attempts=attempts)
+            counts["retry"] += 1
+        else:
+            _record_outcome(pk, sent=True)
+            counts["sent"] += 1
+    counts["pruned"] = prune()
+    if counts["sent"] or counts["retry"] or counts["failed"]:
+        logger.info("Grade event publication: %s", counts)
+    return counts
+
+
+def prune():
+    cutoff = _now() - timedelta(days=retention_days())
+    with scoped_session() as session:
+        return (
+            session.query(GradeEvent)
+            .filter(or_(GradeEvent.sent_at < cutoff, GradeEvent.failed_at < cutoff))
+            .delete(synchronize_session=False)
+        )

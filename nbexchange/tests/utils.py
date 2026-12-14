@@ -18,6 +18,7 @@ from nbexchange.models.actions import Action
 from nbexchange.models.assignments import Assignment as AssignmentModel
 from nbexchange.models.courses import Course
 from nbexchange.models.feedback import Feedback
+from nbexchange.models.grade_events import GradeEvent
 from nbexchange.models.notebooks import Notebook
 from nbexchange.models.subscriptions import Subscription
 from nbexchange.models.users import User
@@ -323,6 +324,7 @@ def clear_database(db):
     db.query(AssignmentModel).delete()
     db.query(Course).delete()
     db.query(Feedback).delete()
+    db.query(GradeEvent).delete()
     db.query(Notebook).delete()
     db.query(Subscription).delete()
     db.query(User).delete()

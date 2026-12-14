@@ -10,14 +10,14 @@ from sentry_sdk.integrations.tornado import TornadoIntegration
 from sqlalchemy.exc import OperationalError
 from tornado import web
 from tornado.httpserver import HTTPServer
-from tornado.ioloop import IOLoop
+from tornado.ioloop import IOLoop, PeriodicCallback
 from tornado.log import LogFormatter, access_log, app_log, gen_log
 from tornado_prometheus import MetricsHandler, PrometheusMixIn
 from traitlets import Bool, Dict, Integer, Type, Unicode, default
 from traitlets.config import Application, catch_config_error
 
 import nbexchange.dbutil
-from nbexchange import dbutil, handlers
+from nbexchange import dbutil, grade_events, handlers
 from nbexchange.handlers import base
 from nbexchange.handlers.auth.user_handler import BaseUserHandler
 
@@ -316,7 +316,26 @@ Defaults to 'sqlite:///:memory:' (an in-memory SQLite database)
         self.init_tornado_application()
         logging.info("app.initialisze init_tornado_application completed")
 
+    grade_event_publish_interval = Integer(
+        int(os.environ.get("GRADE_EVENT_PUBLISH_INTERVAL", "15")),
+        config=True,
+        help="Seconds between attempts to publish pending grade events to Noteable.",
+    )
+    grade_event_publisher = None
+
+    def start_grade_event_publisher(self):
+        if not grade_events.enabled():
+            self.log.info("Grade event publication is disabled (no GRADE_EVENT_ENDPOINT/GRADE_EVENT_SERVICE_TOKEN)")
+            return
+        self.log.info(f"Publishing grade events to {grade_events.endpoint()}")
+        self.grade_event_publisher = PeriodicCallback(
+            grade_events.publish_pending, self.grade_event_publish_interval * 1000
+        )
+        self.grade_event_publisher.start()
+
     def stop(self):
+        if self.grade_event_publisher is not None:
+            self.grade_event_publisher.stop()
         self.http_server.stop()
 
     def start(self, run_loop=True):
@@ -330,6 +349,7 @@ Defaults to 'sqlite:///:memory:' (an in-memory SQLite database)
         # we _also_ do size-checks in code (both plugin & exchange side)
         self.http_server = HTTPServer(self.tornado_application, xheaders=True, max_buffer_size=self.max_buffer_size)
         self.http_server.listen(self.port, address=self.ip)
+        self.start_grade_event_publisher()
         logging.info("app.start about to hit the IOLoop start")
         if run_loop:
             IOLoop.current().start()

@@ -33,6 +33,8 @@ dependencies = [
   "humanize",
   "jupyter_server>=2",
   "sqlalchemy>=2.1,<2.2",
+  # SQLAlchemy 2.1 maps postgresql:// URLs to psycopg 3, so the driver must be declared.
+  "psycopg[binary]>=3.2,<4",
   "PyJWT==2.14.0",
   "sentry-sdk==2.44.0",
   # matches jupyterlab for convenience.

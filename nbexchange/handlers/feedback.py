@@ -6,6 +6,7 @@ import time
 from dateutil import parser
 from tornado import web
 
+from nbexchange import grade_events
 from nbexchange.database import scoped_session
 from nbexchange.handlers.base import BaseHandler, authenticated
 from nbexchange.models.actions import Action, AssignmentActions
@@ -242,5 +243,15 @@ class FeedbackHandler(BaseHandler):
                 location=feedback_file,
             )
             session.add(action)
+
+            # Same transaction as the release: Noteable is told iff the release is recorded.
+            grade_events.record_feedback_released(
+                session,
+                org_id=course.org_id,
+                course_code=course.course_code,
+                assignment_code=assignment.assignment_code,
+                student_id=student.name,
+                notebook=notebook.name,
+            )
 
         self.finish({"success": True, "note": "Feedback released"})

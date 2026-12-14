@@ -164,7 +164,7 @@ def test_publish_does_nothing_when_disabled(app, clear_database):  # noqa: F811
     pk = _add_event()
     with patch.dict(os.environ, {"GRADE_EVENT_ENDPOINT": "", "GRADE_EVENT_SERVICE_TOKEN": ""}):
         counts = yield grade_events.publish_pending()
-    assert counts == {"sent": 0, "retry": 0, "failed": 0, "pruned": 0}
+    assert counts == {"sent": 0, "retry": 0, "failed": 0, "stale": 0, "pruned": 0}
     assert _row(pk).attempts == 0
 
 
@@ -211,7 +211,8 @@ def test_outcome_of_an_expired_claim_is_ignored(app, clear_database):  # noqa: F
         assert grade_events._record_outcome(pk, other[3], error="HTTP 400", permanent=True)
 
     with patch.dict(os.environ, ENABLED_ENV), patch.object(grade_events, "_send", slow_send_then_reclaimed):
-        yield grade_events.publish_pending()
+        counts = yield grade_events.publish_pending()
+    assert counts == {"sent": 0, "retry": 0, "failed": 0, "stale": 1, "pruned": 0}  # discarded, not "sent"
     row = _row(pk)
     assert row.failed_at is not None and row.sent_at is None  # exactly one outcome
     assert row.attempts == 2

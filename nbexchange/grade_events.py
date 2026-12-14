@@ -148,7 +148,7 @@ async def _send(event_id, payload):
 
 async def publish_pending(batch_size=100):
     """Publish due signals once. Returns a dict of counts (for logs and tests)."""
-    counts = {"sent": 0, "retry": 0, "failed": 0, "pruned": 0}
+    counts = {"sent": 0, "retry": 0, "failed": 0, "stale": 0, "pruned": 0}
     if not enabled():
         return counts
     for _ in range(batch_size):
@@ -162,18 +162,20 @@ async def publish_pending(batch_size=100):
             status = exc.code
             # 599 is Tornado's code for connection errors and timeouts.
             permanent = 400 <= status < 500 and status not in TRANSIENT_STATUSES
-            _record_outcome(pk, attempts, error=f"HTTP {status}", permanent=permanent)
-            if permanent:
-                logger.error("Noteable rejected grade event %s with HTTP %s; not retrying", event_id, status)
-                counts["failed"] += 1
-            else:
-                counts["retry"] += 1
+            outcome = "failed" if permanent or attempts >= MAX_ATTEMPTS else "retry"
+            recorded = _record_outcome(pk, attempts, error=f"HTTP {status}", permanent=permanent)
         except Exception as exc:  # DNS failures, refused connections and similar
-            _record_outcome(pk, attempts, error=type(exc).__name__)
-            counts["retry"] += 1
+            outcome = "failed" if attempts >= MAX_ATTEMPTS else "retry"
+            recorded = _record_outcome(pk, attempts, error=type(exc).__name__)
         else:
-            _record_outcome(pk, attempts, sent=True)
-            counts["sent"] += 1
+            outcome, recorded = "sent", _record_outcome(pk, attempts, sent=True)
+        if not recorded:
+            # Our claim expired and another publisher now owns the row; its outcome stands.
+            logger.debug("Discarded the outcome of an expired claim for grade event %s", event_id)
+            outcome = "stale"
+        elif outcome == "failed":
+            logger.error("Grade event %s will not be retried (%s attempts)", event_id, attempts)
+        counts[outcome] += 1
     counts["pruned"] = prune()
     if counts["sent"] or counts["retry"] or counts["failed"]:
         logger.info("Grade event publication: %s", counts)

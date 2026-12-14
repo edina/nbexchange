@@ -77,48 +77,56 @@ def _backoff(attempts):
     return timedelta(seconds=min(3600, 30 * 2 ** max(0, attempts - 1)))
 
 
-def _claim_due(batch_size):
-    """Claim up to batch_size due rows. Safe with several replicas: a row is only claimed by one UPDATE."""
+def _due(now):
+    return (
+        GradeEvent.sent_at.is_(None),
+        GradeEvent.failed_at.is_(None),
+        or_(GradeEvent.next_attempt_at.is_(None), GradeEvent.next_attempt_at <= now),
+    )
+
+
+def _claim_next():
+    """Claim the next due row just before sending it. Returns (id, event_id, payload, attempts) or None.
+
+    Claiming one row at a time keeps each claim far longer than the single request it covers.
+    A row is claimed by exactly one conditional UPDATE, so replicas never send it concurrently.
+    """
     now = _now()
-    claimed = []
     with scoped_session() as session:
-        candidates = (
-            session.query(GradeEvent.id)
-            .filter(GradeEvent.sent_at.is_(None), GradeEvent.failed_at.is_(None))
-            .filter(or_(GradeEvent.next_attempt_at.is_(None), GradeEvent.next_attempt_at <= now))
-            .order_by(GradeEvent.id)
-            .limit(batch_size)
-            .all()
-        )
+        candidates = session.query(GradeEvent.id).filter(*_due(now)).order_by(GradeEvent.id).limit(5).all()
         for (pk,) in candidates:
-            result = session.execute(
+            claimed = session.execute(
                 update(GradeEvent)
-                .where(
-                    GradeEvent.id == pk,
-                    GradeEvent.sent_at.is_(None),
-                    GradeEvent.failed_at.is_(None),
-                    or_(GradeEvent.next_attempt_at.is_(None), GradeEvent.next_attempt_at <= now),
-                )
+                .where(GradeEvent.id == pk, *_due(now))
                 .values(next_attempt_at=now + timedelta(seconds=CLAIM_SECONDS), attempts=GradeEvent.attempts + 1)
             )
-            if result.rowcount == 1:
-                claimed.append(pk)
-        rows = session.query(GradeEvent).filter(GradeEvent.id.in_(claimed)).order_by(GradeEvent.id).all() if claimed else []
-        return [(row.id, row.event_id, row.payload, row.attempts) for row in rows]
+            if claimed.rowcount == 1:
+                row = session.get(GradeEvent, pk)
+                return row.id, row.event_id, row.payload, row.attempts
+    return None
 
 
-def _record_outcome(pk, *, sent=False, error=None, permanent=False, attempts=0):
+def _record_outcome(pk, attempts, *, sent=False, error=None, permanent=False):
+    """Record the result of the claim identified by (pk, attempts). A stale claim records nothing."""
     now = _now()
+    if sent:
+        values = {"sent_at": now, "next_attempt_at": None, "last_error": None}
+    elif permanent or attempts >= MAX_ATTEMPTS:
+        values = {"failed_at": now, "next_attempt_at": None, "last_error": (error or "")[:255]}
+    else:
+        values = {"next_attempt_at": now + _backoff(attempts), "last_error": (error or "")[:255]}
     with scoped_session() as session:
-        row = session.get(GradeEvent, pk)
-        if row is None:  # pruned or deleted meanwhile
-            return
-        if sent:
-            row.sent_at, row.next_attempt_at, row.last_error = now, None, None
-        elif permanent or attempts >= MAX_ATTEMPTS:
-            row.failed_at, row.next_attempt_at, row.last_error = now, None, (error or "")[:255]
-        else:
-            row.next_attempt_at, row.last_error = now + _backoff(attempts), (error or "")[:255]
+        result = session.execute(
+            update(GradeEvent)
+            .where(
+                GradeEvent.id == pk,
+                GradeEvent.attempts == attempts,
+                GradeEvent.sent_at.is_(None),
+                GradeEvent.failed_at.is_(None),
+            )
+            .values(**values)
+        )
+        return result.rowcount == 1
 
 
 async def _send(event_id, payload):
@@ -143,24 +151,28 @@ async def publish_pending(batch_size=100):
     counts = {"sent": 0, "retry": 0, "failed": 0, "pruned": 0}
     if not enabled():
         return counts
-    for pk, event_id, payload, attempts in _claim_due(batch_size):
+    for _ in range(batch_size):
+        claimed = _claim_next()
+        if claimed is None:
+            break
+        pk, event_id, payload, attempts = claimed
         try:
             await _send(event_id, payload)
         except HTTPClientError as exc:
             status = exc.code
             # 599 is Tornado's code for connection errors and timeouts.
             permanent = 400 <= status < 500 and status not in TRANSIENT_STATUSES
-            _record_outcome(pk, error=f"HTTP {status}", permanent=permanent, attempts=attempts)
+            _record_outcome(pk, attempts, error=f"HTTP {status}", permanent=permanent)
             if permanent:
                 logger.error("Noteable rejected grade event %s with HTTP %s; not retrying", event_id, status)
                 counts["failed"] += 1
             else:
                 counts["retry"] += 1
         except Exception as exc:  # DNS failures, refused connections and similar
-            _record_outcome(pk, error=type(exc).__name__, attempts=attempts)
+            _record_outcome(pk, attempts, error=type(exc).__name__)
             counts["retry"] += 1
         else:
-            _record_outcome(pk, sent=True)
+            _record_outcome(pk, attempts, sent=True)
             counts["sent"] += 1
     counts["pruned"] = prune()
     if counts["sent"] or counts["retry"] or counts["failed"]:

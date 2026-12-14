@@ -27,7 +27,10 @@ feedback_filename = os.path.join(os.path.dirname(__file__), "data", "assignment-
 feedbacks = get_feedback_dict(feedback_filename)
 released_files, notebooks, _ = get_files_dict()
 
-ENABLED_ENV = {"GRADE_EVENT_ENDPOINT": "http://noteable-api:8000/internal/grade-events/", "GRADE_EVENT_SERVICE_TOKEN": "t"}
+ENABLED_ENV = {
+    "GRADE_EVENT_ENDPOINT": "http://noteable-api:8000/internal/grade-events/",
+    "GRADE_EVENT_SERVICE_TOKEN": "t",
+}
 
 
 def _events():
@@ -178,3 +181,37 @@ def test_publish_prunes_old_finished_events(app, clear_database):  # noqa: F811
         counts = yield grade_events.publish_pending()
     assert counts["pruned"] == 1
     assert _row(keep).sent_at is not None
+
+
+@pytest.mark.gen_test
+def test_publish_claims_each_row_only_when_it_is_sent(app, clear_database):  # noqa: F811
+    pks = [_add_event(event_id=f"e{i}") for i in range(3)]
+    unclaimed_while_sending_first = []
+
+    async def send(event_id, payload):
+        if event_id == "e0":
+            unclaimed_while_sending_first.extend(_row(pk).attempts for pk in pks[1:])
+
+    with patch.dict(os.environ, ENABLED_ENV), patch.object(grade_events, "_send", send):
+        counts = yield grade_events.publish_pending()
+    assert counts["sent"] == 3
+    assert unclaimed_while_sending_first == [0, 0]  # later rows were not claimed early
+
+
+@pytest.mark.gen_test
+def test_outcome_of_an_expired_claim_is_ignored(app, clear_database):  # noqa: F811
+    pk = _add_event()
+
+    async def slow_send_then_reclaimed(event_id, payload):
+        # The claim expires mid-request and another replica claims the row and gives up on it.
+        with scoped_session() as session:
+            session.get(GradeEvent, pk).next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        other = grade_events._claim_next()
+        assert other is not None and other[3] == 2
+        assert grade_events._record_outcome(pk, other[3], error="HTTP 400", permanent=True)
+
+    with patch.dict(os.environ, ENABLED_ENV), patch.object(grade_events, "_send", slow_send_then_reclaimed):
+        yield grade_events.publish_pending()
+    row = _row(pk)
+    assert row.failed_at is not None and row.sent_at is None  # exactly one outcome
+    assert row.attempts == 2
